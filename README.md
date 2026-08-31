@@ -19,7 +19,8 @@ O sistema opera com um motor híbrido de duas camadas que trabalham de forma ind
 A camada de **busca** recupera filmes a partir do que o usuário descreve, mesmo sem lembrar o nome:
 *   **Sinal lexical (BM25):** indexamos as sinopses com um `CountVectorizer` (stopwords em PT) e ranqueamos por BM25 — ótimo para casar termos exatos.
 *   **Sinal semântico (Embeddings multilíngues):** as sinopses, gêneros e *keywords* são convertidos em vetores densos com `sentence-transformers`. A busca usa **similaridade de cosseno**, entendendo o tema mesmo quando as palavras não batem.
-*   **Fusão de sinais:** os scores lexical e semântico são combinados, e o resultado é explicado no card (tema, sinopse, termos, nome).
+*   **Fusão de sinais:** os três scores são padronizados (z-score) e somados com um prior de popularidade; o resultado é explicado no card (tema, sinopse, termos, nome). A [tabela de ablação](#-tabela-de-ablação-por-sinal) mostra o ganho da fusão sobre cada sinal isolado.
+*   **Re-ranker (2º estágio):** um *cross-encoder* multilíngue re-pontua o top-300 lendo consulta e sinopse juntas — ligável/desligável (`RECOMENDAI_RERANK`).
 *   **Busca facetada:** título *fuzzy* (`rapidfuzz`), filtros de diretor/ator, gênero, idioma e faixa de anos.
 
 ### 2. Machine Learning (ML) — *o que assistir a seguir*
@@ -52,6 +53,7 @@ RecomendaAI/
 │   └── posters.py
 ├── retrieval/              # SRI — busca por sinopse/nome/pessoa
 │   ├── search_engine.py    # Motor de busca (BM25 + embeddings + fuzzy)
+│   ├── reranker.py         # 2º estágio: cross-encoder sobre o top-300
 │   ├── index_builder.py    # Constrói o índice → retrieval/index/
 │   └── index/              # Índices serializados (BM25, embeddings, meta)
 ├── recommender/            # ML — recomendação personalizada
@@ -60,11 +62,17 @@ RecomendaAI/
 │   ├── letterboxd.py       # Importação do ratings.csv
 │   ├── train.py            # Treina o SVD → recommender/weights/
 │   └── weights/            # Fatores latentes (.npy) + meta.json
+├── eval/                   # Avaliação executável do SRI (fonte de verdade)
+│   ├── run.py              # `python -m eval.run` → métricas + JSON versionado
+│   ├── metrics.py          # nDCG@10, MRR, Recall@k, Precision@k
+│   ├── pipelines.py        # variantes da ablação por sinal
+│   ├── datasets/           # queries.jsonl (142 consultas, split dev/teste)
+│   └── results/            # JSON por rodada + history.jsonl
 ├── database/
 │   └── models.py           # Esquema do banco (SQLAlchemy)
 ├── research/
 │   ├── train_model.ipynb   # Notebook didático de treino/experimentos
-│   └── evaluate_sri.ipynb  # Avaliação do SRI (Precision@K e latência)
+│   └── evaluate_sri.ipynb  # Exploração manual do SRI (não é a avaliação oficial)
 ├── data/
 │   └── tmdb_movies_large.json  # Dataset de metadados da TMDB
 └── frontend/               # UI/UX (index.html + style.css)
@@ -98,8 +106,38 @@ python -m retrieval.index_builder   # reconstrói retrieval/index/
 python -m recommender.train         # retreina o SVD em recommender/weights/
 ```
 
-### 5. Avaliação de Métricas
-Para mensurar a qualidade e a performance do SRI, abra `research/evaluate_sri.ipynb` e execute as células para calcular a **Precisão em K (Precision@K)** e o **Tempo Médio de Resposta** por consulta (latência em milissegundos).
+### 5. Avaliação do SRI
+A avaliação é **executável** e a saída é **JSON versionado** em `eval/results/` — não vive mais num notebook.
+
+```bash
+python -m eval.run                # split de teste, 5 pipelines, grava o JSON
+python -m eval.run --fast         # sem o cross-encoder (segundos, não minutos)
+python -m eval.run --split dev    # conjunto de calibração
+```
+
+Cada consulta é uma **paráfrase de enredo** e existe **um único** filme relevante (recuperação *known-item* sobre os ≈22 mil títulos). Conjunto: **142 consultas** — as 52 originais (35 dev / 17 teste) + **90 novas nunca usadas na calibração** (60 dev / 30 teste). Só o **split de teste (47)** é reportado. Detalhes e protocolo em [`eval/README.md`](eval/README.md).
+
+---
+
+## 📊 Tabela de ablação por sinal
+
+Cada sinal **isolado** vs. a **fusão** vs. a fusão **com o re-ranker** — split de teste, 47 consultas *held-out*:
+
+| Pipeline | nDCG@10 | MRR | Recall@10 | Recall@50 | Precision@10 | mediana | latência p50 |
+|---|---|---|---|---|---|---|---|
+| BM25 puro *(lexical)* | 0,360 | 0,316 | 0,53 | 0,66 | 0,053 | #7 | 2 ms |
+| Só embedding *(semântico)* | 0,299 | 0,260 | 0,45 | 0,53 | 0,045 | #25 | 5 ms |
+| Só temático *(keywords)* | 0,310 | 0,256 | 0,51 | 0,64 | 0,051 | #10 | 5 ms |
+| **Fusão** — sem re-ranker | **0,733** | **0,686** | **0,89** | **0,94** | 0,089 | **#1** | 7 ms |
+| Fusão **+ re-ranker** *(produção)* | 0,740 | 0,694 | 0,89 | 0,92 | 0,089 | #1 | 1 943 ms |
+
+> `Precision@10` tem teto de `0,1` — só há um relevante por consulta; está aqui por continuidade com a métrica antiga.
+
+**Leitura:**
+- **Os sinais são complementares.** Nenhum sozinho passa de nDCG@10 ≈ 0,36; a fusão salta para **0,73** e leva a mediana da posição para **#1**. O lexical resgata enredos com termo próprio, o semântico entende paráfrase, o temático pega conceito ("time loop", "memory loss") — juntos cobrem os buracos uns dos outros.
+- **O re-ranker tem ganho marginal neste *held-out*** (nDCG@10 +0,007, MRR +0,008) e custa **≈280× mais latência**; ainda derruba um pouco o Recall@50 (reordena o pool e às vezes empurra o alvo para fora do top-50). Mantê-lo ligado em produção (`RECOMENDAI_RERANK=1`) é uma decisão revisível — a evidência para desligá-lo ou só acioná-lo em consultas difíceis está na tabela.
+
+Regerar: `python -m eval.run` reescreve `eval/results/latest__test.json` e adiciona uma linha em `eval/results/history.jsonl`.
 
 ---
 
@@ -108,7 +146,8 @@ Para mensurar a qualidade e a performance do SRI, abra `research/evaluate_sri.ip
 1.  **Coleta:** metadados dos filmes (sinopses, gêneros, elenco) vêm da TMDB; os ratings reais alimentam o modelo colaborativo.
 2.  **Indexação:** `retrieval/index_builder.py` gera os índices de busca (BM25 + embeddings).
 3.  **Treino:** `recommender/train.py` ajusta o SVD nos ratings reais e serializa os fatores latentes.
-4.  **Entrega:** o motor híbrido combina busca e recomendação para responder em tempo real na interface.
+4.  **Avaliação:** `python -m eval.run` mede o SRI no split de teste e versiona o resultado em `eval/results/`.
+5.  **Entrega:** o motor híbrido combina busca e recomendação para responder em tempo real na interface.
 
 ---
 

@@ -245,9 +245,19 @@ $$
 $$
 
 <details>
-<summary><b>📊 Desempenho (avaliação de 52 consultas)</b></summary>
+<summary><b>📊 Desempenho — ablação por sinal (split de teste, 47 consultas <i>held-out</i>)</b></summary>
 
-Com e5-large + fusão + cross-encoder (pool 300 / blend 0.5): **MRR 0.69**, hits@10 = 45/52, **mediana da posição #1**, rank médio **#5.9**. O re-ranking só atua em **descrições** (≥ 4 palavras); para nomes quase-exatos a primeira etapa já é suficiente.
+Medido por `python -m eval.run` (ver [`eval/`](../eval/README.md)). Recuperação *known-item*, e5-large, pool 300 / blend 0.5:
+
+| Pipeline | nDCG@10 | MRR | Recall@50 | mediana |
+|---|---|---|---|---|
+| BM25 puro (lexical) | 0,360 | 0,316 | 0,66 | #7 |
+| Só embedding (semântico) | 0,299 | 0,260 | 0,53 | #25 |
+| Só temático (keywords) | 0,310 | 0,256 | 0,64 | #10 |
+| **Fusão** — sem re-ranker | **0,733** | **0,686** | **0,94** | **#1** |
+| Fusão **+ cross-encoder** | 0,740 | 0,694 | 0,92 | #1 |
+
+A fusão dispara acima de qualquer sinal isolado (sinais complementares). O cross-encoder acrescenta pouco neste *held-out* (nDCG@10 +0,007) a um custo de latência ≈280× — mantê-lo ligado é revisível. No split de **calibração** (dev, 95 consultas) a fusão sozinha chega a **nDCG@10 0,82 / MRR 0,79**; a diferença dev→teste é o quanto o número "de casa" está otimista.
 
 </details>
 

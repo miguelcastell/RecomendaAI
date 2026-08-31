@@ -1,17 +1,16 @@
-"""Harness de avaliaÃ§Ã£o da busca por sinopse.
+"""Harness legado de avaliação da busca por sinopse (52 casos, MRR/hits@k).
+
+⚠️  SUPERSEDIDO por `eval/` — use `python -m eval.run` (split dev/teste, nDCG@10,
+    MRR, Recall@50, tabela de ablação, saída em JSON versionado). Este arquivo
+    fica só como referência histórica da calibração dos pesos da fusão.
 
 Para cada par (consulta em PT, filme esperado), roda o ranking de sinopse sobre
-todo o catÃ¡logo e reporta a **posiÃ§Ã£o** (1-based) do filme alvo. Agrega com
-**MRR**, **hits@k** e posiÃ§Ã£o mediana/mÃ©dia. Use para medir antes/depois de cada
-mudanÃ§a no ranking.
-
-SÃ£o 52 casos: 12 "core" (curados, alguns difÃ­ceis de propÃ³sito) + 40 "extended"
-(filmes famosos, parÃ¡frases estilo-usuÃ¡rio com baixo overlap lexical com a sinopse
-real â€” para medir generalizaÃ§Ã£o e evitar overfitar nos 12 originais).
+todo o catálogo e reporta a posição (1-based) do filme alvo; agrega com MRR,
+hits@k e posição mediana/média.
 
 Rodar:  .venv/bin/python -m retrieval.eval_harness
         .venv/bin/python -m retrieval.eval_harness --verbose
-        .venv/bin/python -m retrieval.eval_harness --core   (sÃ³ os 12 originais)
+        .venv/bin/python -m retrieval.eval_harness --core
         .venv/bin/python -m retrieval.eval_harness --weights lexical=0.25,embed=0.5,keyword=0.45
 """
 
