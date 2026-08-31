@@ -91,6 +91,22 @@ class CollaborativeRecommender:
                 agg[int(nbr)] = agg.get(int(nbr), 0.0) + float(w * sim)
         return agg
 
+    def item_neighbors(self, tmdb_id: int, top: Optional[int] = None
+                       ) -> list[tuple[int, float]]:
+        """Vizinhos item-item pré-computados de um filme: [(tmdb_id, sim)] por sim
+        decrescente. Lista vazia se o filme não está no modelo colaborativo
+        (ex.: lançamento recente sem ratings) — o chamador degrada para conteúdo."""
+        row = self.item_index.get(int(tmdb_id))
+        if row is None:
+            return []
+        out = [
+            (int(self.item_ids[int(nbr)]), float(sim))
+            for nbr, sim in zip(self.neighbors[row], self.neighbor_sims[row])
+            if sim > 0
+        ]
+        out.sort(key=lambda kv: kv[1], reverse=True)
+        return out[:top] if top else out
+
     def _popularity_rows(self) -> list[int]:
         """Linhas (em qi) ordenadas por popularidade do catÃ¡logo."""
         cat = catalog.get_catalog()

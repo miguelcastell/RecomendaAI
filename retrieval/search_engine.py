@@ -77,6 +77,16 @@ def _name_key(s: str) -> str:
     return " ".join(toks)
 
 
+def _alnum_key(s: str) -> str:
+    """Chave de comparação de título: sem acento, sem pontuação, minúscula, sem o
+    artigo inicial. Faz 'spider man' == 'Spider-Man' (o hífen não penaliza mais)."""
+    s = re.sub(r"[^a-z0-9]+", " ", _strip_accents((s or "").lower())).strip()
+    toks = s.split()
+    if toks and toks[0] in _PT_ARTICLES:
+        toks = toks[1:]
+    return " ".join(toks)
+
+
 def _name_score(query_key: str, title: str) -> float:
     """Score de nome (0–1+): WRatio (tolera typo/partial) com duas penalizações.
 
@@ -150,6 +160,16 @@ DEFAULT_POP_PRIOR = float(os.environ.get("RECOMENDAI_POP_PRIOR", "0.35"))
 RERANK_POOL = int(os.environ.get("RECOMENDAI_RERANK_POOL", "300"))
 RERANK_BLEND = float(os.environ.get("RECOMENDAI_RERANK_BLEND", "0.5"))
 RERANK_ENABLED = os.environ.get("RECOMENDAI_RERANK", "1").lower() not in ("0", "false", "no")
+
+# Fallback de título via TMDB: resolve títulos em qualquer idioma (ex.: inglês) e
+# tolera digitação aproximada, mapeando o resultado para o catálogo. Só dispara
+# quando o casamento LOCAL (títulos PT) é fraco — economiza chamadas — e a consulta
+# é curta (parece um título, não uma descrição de enredo). A confiança vem da
+# similaridade da consulta ao title/original_title que a própria TMDB devolve.
+TMDB_NAME_FALLBACK = os.environ.get("RECOMENDAI_TMDB_NAMES", "1").lower() not in ("0", "false", "no")
+TMDB_LOCAL_GOOD = 0.93      # casamento local já ótimo → nem chama a TMDB
+TMDB_TITLE_CUTOFF = 0.55    # similaridade mínima do título TMDB à consulta
+TMDB_MAX_TITLE_WORDS = 8    # acima disso é descrição de enredo, não título
 
 
 def _zscore(x: np.ndarray) -> np.ndarray:
@@ -377,18 +397,17 @@ class SearchEngine:
         return True
 
     # =================================================================== modos
-    def search_by_name(self, query: str, n: int = 10, score_cutoff: float = 50.0
-                       ) -> list[tuple[int, float]]:
-        """Nome fuzzy via rapidfuzz (erro de digitação / nome parcial).
+    def _local_name_scored(self, query: str, n: int, score_cutoff: float = 50.0
+                           ) -> list[tuple[int, float]]:
+        """Nome fuzzy via rapidfuzz sobre os títulos PT do catálogo (erro de
+        digitação / nome parcial).
 
-        `processor=str.lower` torna o casamento case-insensitive (sem isso o
-        `WRatio` dava "matrix"→"Animatrix" 90 > "Matrix" exato 83). Além disso, um
-        match **exato** ou de **prefixo** do título recebe um bônus, para que o
-        título buscado vença substrings mais longas que o contêm."""
+        `processor=_name_key` torna o casamento case-insensitive e ignora o artigo
+        inicial (sem isso o `WRatio` dava "matrix"→"Animatrix" 90 > "Matrix" exato
+        83). Um match **exato** ou de **prefixo** recebe bônus, para que o título
+        buscado vença substrings mais longas que o contêm."""
         from rapidfuzz import fuzz, process
 
-        # Pré-seleção rápida por WRatio (sobre os 22k), depois re-pontua o topo com
-        # `_name_score` (WRatio + penalização de cobertura + bônus exato/prefixo).
         results = process.extract(
             query, self._titles, scorer=fuzz.WRatio, processor=_name_key,
             limit=n * 8, score_cutoff=score_cutoff,
@@ -397,7 +416,57 @@ class SearchEngine:
         scored = [(self._title_ids[idx], _name_score(qk, self._titles[idx]))
                   for _title, _score, idx in results]
         scored.sort(key=lambda kv: kv[1], reverse=True)
-        return scored[: n * 4]
+        return scored
+
+    def _tmdb_title_scores(self, query: str, n: int) -> tuple[dict[int, float], float]:
+        """Filmes do catálogo achados pela TMDB para `query` (título em qualquer
+        idioma, fuzzy), com a similaridade da consulta ao title/original_title
+        devolvido pela TMDB como score. Devolve ({tmdb_id: score}, confiança)."""
+        if not TMDB_NAME_FALLBACK or len(query.split()) > TMDB_MAX_TITLE_WORDS:
+            return {}, 0.0
+        from core import tmdb
+        if not tmdb.is_configured():
+            return {}, 0.0
+        try:
+            hits = tmdb.search_movies(query, limit=n * 2)
+        except Exception:
+            return {}, 0.0
+
+        from rapidfuzz import fuzz
+        qk = _alnum_key(query)
+        out: dict[int, float] = {}
+        # `hits` já vem ordenado por relevância/popularidade da TMDB; uma penalidade
+        # leve por posição preserva essa ordem dentro dos títulos que casam (ex.: o
+        # "Spider-Man" original vem antes dos derivados, sem afetar o filtro).
+        for rank, h in enumerate(hits):
+            tid = int(h.get("id") or 0)
+            if tid not in self.catalog:
+                continue  # só o que o sistema conhece (tem sinopse/pôster/dados)
+            sim = max(fuzz.WRatio(qk, _alnum_key(h.get("title") or "")),
+                      fuzz.WRatio(qk, _alnum_key(h.get("original_title") or ""))) / 100.0
+            if sim >= TMDB_TITLE_CUTOFF:
+                out[tid] = max(out.get(tid, 0.0), sim * (1.0 - 0.015 * rank))
+        return out, (max(out.values()) if out else 0.0)
+
+    def _name_scores(self, query: str, n: int, score_cutoff: float = 50.0
+                     ) -> tuple[dict[int, float], float]:
+        """Scores de nome (catálogo local + fallback TMDB) e a confiança do melhor
+        casamento de título TMDB (0 se não houve). O TMDB só é consultado quando o
+        casamento local é fraco — um título PT exato dispensa a rede."""
+        scored = self._local_name_scored(query, n, score_cutoff)
+        merged = dict(scored)
+        conf = 0.0
+        if (scored[0][1] if scored else 0.0) < TMDB_LOCAL_GOOD:
+            tmdb_scores, conf = self._tmdb_title_scores(query, n)
+            for tid, s in tmdb_scores.items():
+                merged[tid] = max(merged.get(tid, 0.0), s)
+        return merged, conf
+
+    def search_by_name(self, query: str, n: int = 10, score_cutoff: float = 50.0
+                       ) -> list[tuple[int, float]]:
+        """Busca por nome: catálogo (PT) + fallback TMDB (qualquer idioma, fuzzy)."""
+        merged, _ = self._name_scores(query, n, score_cutoff)
+        return sorted(merged.items(), key=lambda kv: kv[1], reverse=True)[: n * 4]
 
     def _adaptive_lexical_weight(self, query: str) -> float:
         """Peso do sinal lexical (BM25) conforme o tamanho da consulta. Consulta
@@ -507,7 +576,7 @@ class SearchEngine:
         ]
 
     def search_by_person(self, query: str, n: int = 10, role: Optional[str] = None,
-                         score_cutoff: float = 80.0) -> list[tuple[int, float]]:
+                         score_cutoff: float = 75.0) -> list[tuple[int, float]]:
         """Ator/diretor: casa o nome (fuzzy) e agrega os filmes da pessoa."""
         from rapidfuzz import fuzz, process
 
@@ -817,10 +886,14 @@ class SearchEngine:
 
         # auto: o sinal de sinopse (z-score, ilimitado) precisa virar [0,1] para
         # ser comparável ao nome (rapidfuzz [0,1]) antes da soma ponderada. O peso
-        # do nome é ditado pela INTENÇÃO (título quase-exato ⇒ nome domina).
-        name_scores = dict(self.search_by_name(query, n))
-        best_title = self._best_title_match(
-            query, [self.catalog.get(t, {}).get("title") or "" for t in name_scores])
+        # do nome é ditado pela INTENÇÃO (título quase-exato ⇒ nome domina). O
+        # fallback TMDB entra aqui: um título em inglês casa pouco com os títulos PT
+        # locais, então a confiança do TMDB é quem eleva a intenção para "nome".
+        name_scores, tmdb_conf = self._name_scores(query, n)
+        best_title = max(
+            self._best_title_match(
+                query, [self.catalog.get(t, {}).get("title") or "" for t in name_scores]),
+            tmdb_conf)
         name_w, intent = self._intent_weight(best_title, self._adaptive_name_weight(query))
         syn_w = 1.0 - name_w
         row = self._row_index
@@ -990,7 +1063,10 @@ def suggest_people(prefix: str, role: Optional[str] = None, limit: int = 10
     if role in ("actor", "director"):
         sql += " AND mp.role = ?"
         params.append(role)
-    sql += " GROUP BY p.person_id ORDER BY credits DESC LIMIT ?"
+    # Quem começa com o que foi digitado vem primeiro (depois os mais prolíficos),
+    # para o nome certo surgir mesmo com poucas letras.
+    sql += " GROUP BY p.person_id ORDER BY (p.name LIKE ?) DESC, credits DESC LIMIT ?"
+    params.append(f"{prefix}%")
     params.append(limit)
     return db.query(sql, params)
 

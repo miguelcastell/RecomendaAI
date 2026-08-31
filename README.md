@@ -2,35 +2,42 @@
 
 ![Status](https://img.shields.io/badge/status-funcional-success)
 ![Python](https://img.shields.io/badge/python-3.11-blue)
-![Machine Learning](https://img.shields.io/badge/ML-Hybrid-orange)
-![SRI](https://img.shields.io/badge/SRI-TF--IDF-blueviolet)
+![Machine Learning](https://img.shields.io/badge/ML-Híbrido-orange)
+![SRI](https://img.shields.io/badge/SRI-BM25%20%2B%20Embeddings-blueviolet)
 
-O **RecomendAI** é um ecossistema completo de recomendação de filmes que utiliza técnicas avançadas de **Recuperação de Informação (SRI)** e **Machine Learning (ML)** para entregar sugestões personalizadas com precisão cirúrgica.
+O **RecomendAI** é um ecossistema completo de recomendação de filmes que combina técnicas de **Recuperação de Informação (SRI)** e **Machine Learning (ML)** para entregar sugestões personalizadas — e para ajudar você a achar aquele filme que está na ponta da língua.
+
+> 📄 **Quer entender os algoritmos a fundo?** Veja [`docs/METODOLOGIA.md`](docs/METODOLOGIA.md) — cada técnica do SRI e da recomendação explicada (o que faz e o que resolve), com diagramas e fórmulas.
 
 ---
 
 ## 🧠 Arquitetura Tecnológica
 
-Diferente de sistemas simples baseados apenas em tags, o RecomendAI opera através de um motor híbrido de duas camadas:
+O sistema opera com um motor híbrido de duas camadas que trabalham de forma independente e complementar:
 
-### 1. Sistema de Recuperação de Informação (SRI)
-A primeira camada atua na **recuperação de candidatos**. Utilizamos o **Modelo de Espaço Vetorial** para indexar os filmes:
-*   **Indexação Semântica (TF-IDF):** Transformamos as sinopses e gêneros em vetores numéricos. O algoritmo *Term Frequency-Inverse Document Frequency* pondera a relevância das palavras, permitindo que o sistema entenda temas profundos além das categorias óbvias.
-*   **Métrica de Similaridade (Cosine Similarity):** A busca por filmes similares é feita calculando o cosseno do ângulo entre os vetores de conteúdo, recuperando instantaneamente os itens mais próximos no espaço vetorial.
+### 1. Sistema de Recuperação de Informação (SRI) — *achar um filme*
+A camada de **busca** recupera filmes a partir do que o usuário descreve, mesmo sem lembrar o nome:
+*   **Sinal lexical (BM25):** indexamos as sinopses com um `CountVectorizer` (stopwords em PT) e ranqueamos por BM25 — ótimo para casar termos exatos.
+*   **Sinal semântico (Embeddings multilíngues):** as sinopses, gêneros e *keywords* são convertidos em vetores densos com `sentence-transformers`. A busca usa **similaridade de cosseno**, entendendo o tema mesmo quando as palavras não batem.
+*   **Fusão de sinais:** os scores lexical e semântico são combinados, e o resultado é explicado no card (tema, sinopse, termos, nome).
+*   **Busca facetada:** título *fuzzy* (`rapidfuzz`), filtros de diretor/ator, gênero, idioma e faixa de anos.
 
-### 2. Machine Learning (ML)
-A segunda camada realiza o **Ranking e Predição**. 
-*   **Filtragem Colaborativa (SVD):** Utilizamos o algoritmo *Singular Value Decomposition* para prever a nota que um usuário daria a um filme específico, baseando-se em padrões comportamentais latentes.
-*   **Motor Híbrido:** O sistema combina a relevância temática do SRI com a predição personalizada do ML para re-rankear os resultados, garantindo que as recomendações sejam tecnicamente parecidas e pessoalmente interessantes.
+### 2. Machine Learning (ML) — *o que assistir a seguir*
+A camada de **recomendação** prevê o que o usuário vai gostar:
+*   **Filtragem Colaborativa (SVD):** o *Singular Value Decomposition* é treinado em **ratings reais** (≈2,9M de avaliações, ≈19,8k usuários, ≈15k filmes) e atinge **RMSE ≈ 0,80** em holdout. Os fatores latentes ficam serializados em `.npy` para inferência em milissegundos.
+*   **Perfil de gosto:** a partir dos filmes que o usuário curte, montamos um vetor de conteúdo (embeddings) e cruzamos com o sinal colaborativo para re-rankear as sugestões.
+*   **Fallback item-item:** quando não há sinal colaborativo suficiente, usamos os vizinhos mais próximos pré-computados.
 
 ---
 
 ## ⚙️ Funcionalidades Principais
 
-*   **Treinamento Via Notebook:** Ambiente Jupyter completo para análise de dados e retreino de modelos (`research/train_model.ipynb`).
-*   **Persistência de Dados:** Integração com SQLite via SQLAlchemy para armazenar o histórico de preferências dos usuários.
-*   **Motor Otimizado:** Carregamento de pesos pré-treinados (`.pkl`) para respostas em milissegundos.
-*   **Interface Web Moderna:** Frontend responsivo com autocomplete inteligente conectado diretamente ao índice de filmes.
+*   **Três modos de uso:** achar um filme pela busca, escolher filmes favoritos (quantos quiser) ou importar suas notas do **Letterboxd** (`ratings.csv`).
+*   **Explicabilidade:** cada recomendação mostra *por que* apareceu — sinais de match, confiança e o seu perfil de gosto (diretores, gêneros, atores, temas, décadas).
+*   **Autocomplete inteligente:** diretor, ator e títulos sugeridos diretamente do catálogo.
+*   **Pôsteres via TMDB:** imagens carregadas da TMDB com cache local (degradam graciosamente para placeholder).
+*   **Persistência de Dados:** catálogo e ratings em SQLite via SQLAlchemy.
+*   **Motor pronto para rodar:** índices de busca e pesos do recomendador já versionados — a aplicação sobe sem treino prévio.
 
 ---
 
@@ -38,56 +45,70 @@ A segunda camada realiza o **Ranking e Predição**.
 
 ```
 RecomendaAI/
-├── app.py                  # Backend Flask com persistência SQL
-├── models/
-│   ├── recommendation.py   # Motor Híbrido (SRI + ML)
-│   └── weights/            # Modelos treinados (.pkl)
-├── research/
-│   ├── train_model.ipynb   # Notebook de treinamento e experimentos
-│   └── evaluate_sri.ipynb  # Notebook de avaliação de acurácia e eficiência do SRI
+├── app.py                  # Backend Flask (rotas de busca e recomendação)
+├── core/                   # Catálogo, conexão com dados, pôsteres, TMDB
+│   ├── catalog.py
+│   ├── db.py
+│   └── posters.py
+├── retrieval/              # SRI — busca por sinopse/nome/pessoa
+│   ├── search_engine.py    # Motor de busca (BM25 + embeddings + fuzzy)
+│   ├── index_builder.py    # Constrói o índice → retrieval/index/
+│   └── index/              # Índices serializados (BM25, embeddings, meta)
+├── recommender/            # ML — recomendação personalizada
+│   ├── profile.py          # Perfil de gosto (conteúdo + colaborativo)
+│   ├── collaborative.py    # Inferência do SVD
+│   ├── letterboxd.py       # Importação do ratings.csv
+│   ├── train.py            # Treina o SVD → recommender/weights/
+│   └── weights/            # Fatores latentes (.npy) + meta.json
 ├── database/
-│   └── models.py           # Esquema do banco de dados (User Ratings)
+│   └── models.py           # Esquema do banco (SQLAlchemy)
+├── research/
+│   ├── train_model.ipynb   # Notebook didático de treino/experimentos
+│   └── evaluate_sri.ipynb  # Avaliação do SRI (Precision@K e latência)
 ├── data/
 │   └── tmdb_movies_large.json  # Dataset de metadados da TMDB
-└── frontend/               # UI/UX do sistema
+└── frontend/               # UI/UX (index.html + style.css)
 ```
 
 ---
 
-## 🚀 Como Executar e Treinar
+## 🚀 Como Executar
 
 ### 1. Instalação
 ```bash
 pip install -r requirements.txt
 ```
 
-### 2. Treinamento do Modelo
-Para gerar ou atualizar o "cérebro" do sistema:
-1. Abra o arquivo `research/train_model.ipynb`.
-2. Execute todas as células para gerar os arquivos de pesos necessários em `models/weights/`.
-
-> [!IMPORTANT]
-> Como a pasta `models/weights/` está adicionada ao `.gitignore` (para não subir arquivos binários ao GitHub), você **precisa** executar o notebook pelo menos uma vez antes de rodar o servidor `app.py` pela primeira vez para gerar os arquivos de peso.
+### 2. (Opcional) Credenciais da TMDB para pôsteres
+Copie `.env.example` para `.env` e preencha com seu token da TMDB. Sem isso, o sistema funciona normalmente, exibindo placeholders no lugar das imagens.
 
 ### 3. Execução do Servidor
 ```bash
 python app.py
 ```
-Acesse: `http://localhost:5000`
+Acesse: `http://localhost:5001`
 
-### 4. Avaliação de Métricas (Acurácia e Eficiência)
-Para mensurar a qualidade e a performance do Sistema de Recuperação de Informação (SRI):
-1. Abra o notebook `research/evaluate_sri.ipynb`.
-2. Execute o código de teste para calcular a **Precisão em K (Precision@K)** (que afere a eficácia cruzando gêneros semelhantes) e o **Tempo Médio de Resposta** por consulta (que mede a latência em milissegundos).
+> [!NOTE]
+> Os índices de busca (`retrieval/index/`) e os pesos do recomendador (`recommender/weights/`) já estão versionados, então a aplicação sobe direto. Na **primeira busca por sinopse**, o modelo de embeddings do `sentence-transformers` é baixado uma vez (pode levar alguns segundos).
+
+### 4. (Opcional) Reconstruir os modelos
+Para regenerar o índice de busca ou retreinar o recomendador a partir dos dados:
+```bash
+python -m retrieval.index_builder   # reconstrói retrieval/index/
+python -m recommender.train         # retreina o SVD em recommender/weights/
+```
+
+### 5. Avaliação de Métricas
+Para mensurar a qualidade e a performance do SRI, abra `research/evaluate_sri.ipynb` e execute as células para calcular a **Precisão em K (Precision@K)** e o **Tempo Médio de Resposta** por consulta (latência em milissegundos).
 
 ---
 
 ## 📈 Pipeline de Dados
 
-1.  **Coleta:** O usuário seleciona filmes favoritos na interface.
-2.  **Armazenamento:** O sistema salva as preferências como notas implícitas no Banco de Dados.
-3.  **Processamento:** O Notebook consome esses dados para retreinar o SVD.
-4.  **Entrega:** O motor híbrido utiliza os novos pesos para refinar as futuras recomendações.
+1.  **Coleta:** metadados dos filmes (sinopses, gêneros, elenco) vêm da TMDB; os ratings reais alimentam o modelo colaborativo.
+2.  **Indexação:** `retrieval/index_builder.py` gera os índices de busca (BM25 + embeddings).
+3.  **Treino:** `recommender/train.py` ajusta o SVD nos ratings reais e serializa os fatores latentes.
+4.  **Entrega:** o motor híbrido combina busca e recomendação para responder em tempo real na interface.
 
 ---
 
